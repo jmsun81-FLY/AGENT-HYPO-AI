@@ -1,0 +1,6 @@
+{
+  "name": "AGENT HYPO",
+  "description": "One-Sample Hypothesis Testing Assistant powered by Gemini and deterministic Python statistical execution.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
