@@ -7,3 +7,4 @@ coverage/
 .env*
 !.env.example
 .python_venv/
+.python_runtime/

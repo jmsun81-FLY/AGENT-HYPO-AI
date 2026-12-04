@@ -2,12 +2,16 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { extract as tarExtract } from "tar";
 import type {
   BackendHealthStatus,
   PythonHypothesisResult,
   PythonInitStatus,
+  PythonInterpreterSource,
 } from "./src/types/hypothesis.ts";
 
 const execFileAsync = promisify(execFile);
@@ -22,10 +26,18 @@ const ENGINE_REQUIREMENTS_PATH = path.join(
 );
 const LOCAL_VENV_DIR = path.join(__dirname, ".python_venv");
 const TMP_VENV_DIR = path.join(os.tmpdir(), "agent_hypo_venv");
+const LOCAL_STANDALONE_DIR = path.join(__dirname, ".python_runtime");
+const TMP_STANDALONE_DIR = path.join(os.tmpdir(), "agent_hypo_python");
+
+const STANDALONE_PINNED_TAG = "20261201";
+const STANDALONE_PINNED_VERSION = "3.11.18";
 
 interface LocalRuntimeState {
   status: PythonInitStatus;
   statusLabel: string;
+  statusDetail?: string;
+  pythonSource: PythonInterpreterSource | null;
+  searchedLocations: string[];
   pythonAvailable: boolean;
   pythonVersion: string | null;
   numpyAvailable: boolean;
@@ -48,9 +60,18 @@ interface AdapterHealthPayload {
   scipy_version?: string;
 }
 
+interface BasePythonResolution {
+  executable: string;
+  version: string;
+  source: PythonInterpreterSource;
+}
+
 const runtimeState: LocalRuntimeState = {
   status: "initializing",
   statusLabel: "Initializing Python Environment",
+  statusDetail: "Checking configured and system Python interpreters…",
+  pythonSource: null,
+  searchedLocations: [],
   pythonAvailable: false,
   pythonVersion: null,
   numpyAvailable: false,
@@ -74,10 +95,16 @@ function getVenvPythonPath(venvDir: string): string {
     : path.join(venvDir, "bin", "python");
 }
 
+function getStandalonePythonPath(runtimeDir: string): string {
+  return process.platform === "win32"
+    ? path.join(runtimeDir, "python", "python.exe")
+    : path.join(runtimeDir, "python", "bin", "python3");
+}
+
 function isDirWritable(dirPath: string): boolean {
   try {
     fs.accessSync(dirPath, fs.constants.W_OK);
-    const probeDir = path.join(dirPath, `.write_probe_${process.pid}`);
+    const probeDir = path.join(dirPath, `.write_probe_${process.pid}_${Date.now()}`);
     fs.mkdirSync(probeDir);
     fs.rmdirSync(probeDir);
     return true;
@@ -86,44 +113,286 @@ function isDirWritable(dirPath: string): boolean {
   }
 }
 
-function chooseWritableVenvDir(): string {
-  if (fs.existsSync(LOCAL_VENV_DIR) && isDirWritable(LOCAL_VENV_DIR)) {
-    return LOCAL_VENV_DIR;
+function chooseWritableDir(localDir: string, tmpDir: string): string {
+  if (fs.existsSync(localDir) && isDirWritable(localDir)) {
+    return localDir;
   }
   if (isDirWritable(__dirname)) {
-    return LOCAL_VENV_DIR;
+    return localDir;
   }
-  return TMP_VENV_DIR;
+  return tmpDir;
 }
 
-function resolveBasePythonCandidates(): string[] {
-  const candidates: string[] = [];
+function buildSearchCandidates(): Array<{
+  candidate: string;
+  source: PythonInterpreterSource;
+  requiresFileCheck: boolean;
+}> {
+  const candidates: Array<{
+    candidate: string;
+    source: PythonInterpreterSource;
+    requiresFileCheck: boolean;
+  }> = [];
+  const seen = new Set<string>();
+  const add = (
+    candidate: string,
+    source: PythonInterpreterSource,
+    requiresFileCheck: boolean
+  ) => {
+    const trimmed = candidate.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    candidates.push({ candidate: trimmed, source, requiresFileCheck });
+  };
+
   const configured = (process.env.PYTHON_EXECUTABLE || "").trim();
-  if (configured) candidates.push(configured);
-  candidates.push("python3", "python");
-  return Array.from(new Set(candidates));
+  if (configured) {
+    add(configured, "env_var", path.isAbsolute(configured));
+  }
+
+  for (const cmd of ["python3", "python", "python3.12", "python3.11", "python3.10"]) {
+    add(cmd, "path", false);
+  }
+
+  const standardPaths = [
+    "/usr/bin/python3",
+    "/usr/local/bin/python3",
+    "/bin/python3",
+    "/usr/bin/python3.12",
+    "/usr/bin/python3.11",
+    "/usr/bin/python3.10",
+    "/usr/local/bin/python3.12",
+    "/usr/local/bin/python3.11",
+    "/usr/local/bin/python3.10",
+    "/opt/conda/bin/python3",
+    "/opt/python/bin/python3",
+    "/opt/homebrew/bin/python3",
+    path.join(os.homedir(), ".local", "bin", "python3"),
+    "/usr/bin/python",
+    "/usr/local/bin/python",
+  ];
+  for (const absPath of standardPaths) {
+    add(absPath, "standard_path", true);
+  }
+
+  return candidates;
+}
+
+async function probePython3Binary(
+  candidate: string
+): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      candidate,
+      [
+        "-c",
+        "import platform, sys; print(f'{sys.version_info.major}|{platform.python_version()}')",
+      ],
+      { timeout: 5000 }
+    );
+    const [majorStr, version] = stdout.trim().split("|");
+    if (majorStr === "3" && version) {
+      return version;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 async function findWorkingBasePython(): Promise<{
-  executable: string;
-  version: string;
-} | null> {
-  for (const candidate of resolveBasePythonCandidates()) {
-    try {
-      const { stdout } = await execFileAsync(
-        candidate,
-        ["-c", "import platform, sys; print(platform.python_version())"],
-        { timeout: 5000 }
-      );
-      const version = stdout.trim();
-      if (version) {
-        return { executable: candidate, version };
-      }
-    } catch {
-      // Try next candidate
+  resolution: BasePythonResolution | null;
+  searchedLocations: string[];
+}> {
+  const searchedLocations: string[] = [];
+
+  if (process.env.AGENT_HYPO_SKIP_SYSTEM_PYTHON === "1") {
+    searchedLocations.push("(system Python scan skipped for fresh-environment verification)");
+    return { resolution: null, searchedLocations };
+  }
+
+  const candidates = buildSearchCandidates();
+  for (const item of candidates) {
+    searchedLocations.push(item.candidate);
+    if (item.requiresFileCheck && !fs.existsSync(item.candidate)) {
+      continue;
+    }
+    const version = await probePython3Binary(item.candidate);
+    if (version) {
+      return {
+        resolution: {
+          executable: item.candidate,
+          version,
+          source: item.source,
+        },
+        searchedLocations,
+      };
     }
   }
+
+  return { resolution: null, searchedLocations };
+}
+
+function getStandaloneTargetTriple(): string | null {
+  const arch =
+    process.arch === "x64"
+      ? "x86_64"
+      : process.arch === "arm64"
+        ? "aarch64"
+        : null;
+  if (!arch) return null;
+
+  if (process.platform === "linux") {
+    const isMusl =
+      fs.existsSync("/lib/ld-musl-x86_64.so.1") ||
+      fs.existsSync("/lib/ld-musl-aarch64.so.1");
+    return `${arch}-unknown-linux-${isMusl ? "musl" : "gnu"}`;
+  }
+  if (process.platform === "darwin") {
+    return `${arch}-apple-darwin`;
+  }
   return null;
+}
+
+async function resolveStandaloneDownloadUrl(triple: string): Promise<string> {
+  const pinnedAsset = `cpython-${STANDALONE_PINNED_VERSION}+${STANDALONE_PINNED_TAG}-${triple}-install_only.tar.gz`;
+  const pinnedUrl = `https://github.com/astral-sh/python-build-standalone/releases/download/${STANDALONE_PINNED_TAG}/${encodeURIComponent(pinnedAsset)}`;
+
+  const headController = new AbortController();
+  const headTimer = setTimeout(() => headController.abort(), 15000);
+  try {
+    const headRes = await fetch(pinnedUrl, {
+      method: "HEAD",
+      signal: headController.signal,
+    });
+    if (headRes.ok) {
+      return pinnedUrl;
+    }
+  } catch {
+    // Fall back to latest release metadata lookup
+  } finally {
+    clearTimeout(headTimer);
+  }
+
+  const apiController = new AbortController();
+  const apiTimer = setTimeout(() => apiController.abort(), 15000);
+  try {
+    const apiRes = await fetch(
+      "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
+      {
+        headers: { "User-Agent": "agent-hypo-runtime-setup" },
+        signal: apiController.signal,
+      }
+    );
+    if (!apiRes.ok) {
+      throw new Error(`GitHub release lookup failed (HTTP ${apiRes.status})`);
+    }
+    const release = (await apiRes.json()) as {
+      assets?: Array<{ name?: string; browser_download_url?: string }>;
+    };
+    const pattern = new RegExp(
+      `^cpython-3\\.11\\.\\d+\\+\\d+-${triple}-install_only\\.tar\\.gz$`
+    );
+    const match = release.assets?.find(
+      (a) => a.name && pattern.test(a.name) && a.browser_download_url
+    );
+    if (!match?.browser_download_url) {
+      throw new Error(`No standalone Python 3.11 archive available for ${triple}`);
+    }
+    return match.browser_download_url;
+  } finally {
+    clearTimeout(apiTimer);
+  }
+}
+
+async function findOrProvisionStandalonePython(): Promise<BasePythonResolution> {
+  const runtimeDirs = [
+    process.env.AGENT_HYPO_STANDALONE_DIR?.trim() || "",
+    LOCAL_STANDALONE_DIR,
+    TMP_STANDALONE_DIR,
+  ].filter(Boolean);
+
+  for (const dir of runtimeDirs) {
+    const candidate = getStandalonePythonPath(dir);
+    if (fs.existsSync(candidate)) {
+      const version = await probePython3Binary(candidate);
+      if (version) {
+        return {
+          executable: candidate,
+          version,
+          source: "standalone_runtime",
+        };
+      }
+    }
+  }
+
+  const triple = getStandaloneTargetTriple();
+  if (!triple) {
+    throw new Error(
+      `Portable Python auto-provisioning is not supported on ${process.platform}/${process.arch}.`
+    );
+  }
+
+  const targetRuntimeDir =
+    process.env.AGENT_HYPO_STANDALONE_DIR?.trim() ||
+    chooseWritableDir(LOCAL_STANDALONE_DIR, TMP_STANDALONE_DIR);
+  fs.mkdirSync(targetRuntimeDir, { recursive: true });
+
+  const archivePath = path.join(
+    os.tmpdir(),
+    `agent_hypo_python_${process.pid}_${Date.now()}.tar.gz`
+  );
+
+  try {
+    const downloadUrl = await resolveStandaloneDownloadUrl(triple);
+    console.log(
+      `[AGENT HYPO][Python] No system Python found. Provisioning standalone Python (${triple}) from ${downloadUrl}...`
+    );
+
+    const dlController = new AbortController();
+    const dlTimer = setTimeout(() => dlController.abort(), 90000);
+    try {
+      const res = await fetch(downloadUrl, { signal: dlController.signal });
+      if (!res.ok || !res.body) {
+        throw new Error(`Download failed (HTTP ${res.status})`);
+      }
+      const readable = Readable.fromWeb(
+        res.body as unknown as import("node:stream/web").ReadableStream<Uint8Array>
+      );
+      await pipeline(readable, fs.createWriteStream(archivePath));
+    } finally {
+      clearTimeout(dlTimer);
+    }
+
+    await tarExtract({
+      file: archivePath,
+      cwd: targetRuntimeDir,
+    });
+  } finally {
+    if (fs.existsSync(archivePath)) {
+      fs.rmSync(archivePath, { force: true });
+    }
+  }
+
+  const standalonePython = getStandalonePythonPath(targetRuntimeDir);
+  if (!fs.existsSync(standalonePython)) {
+    throw new Error(
+      `Standalone Python extraction finished without creating ${standalonePython}`
+    );
+  }
+
+  const version = await probePython3Binary(standalonePython);
+  if (!version) {
+    throw new Error(
+      `Extracted standalone Python binary at ${standalonePython} failed to execute.`
+    );
+  }
+
+  return {
+    executable: standalonePython,
+    version,
+    source: "standalone_runtime",
+  };
 }
 
 async function verifyInterpreterHealth(
@@ -166,7 +435,6 @@ async function createIsolatedVenv(
 ): Promise<string> {
   const venvPython = getVenvPythonPath(venvDir);
 
-  // If venv python already exists and runs, reuse it.
   if (fs.existsSync(venvPython)) {
     try {
       await execFileAsync(venvPython, ["--version"], { timeout: 5000 });
@@ -184,7 +452,6 @@ async function createIsolatedVenv(
       return venvPython;
     }
   } catch {
-    // Debian/Ubuntu containers often lack python3-venv/ensurepip; clean partial dir and fall back to --without-pip
     fs.rmSync(venvDir, { recursive: true, force: true });
   }
 
@@ -218,9 +485,7 @@ async function ensurePipInVenv(venvPython: string): Promise<void> {
       signal: controller.signal,
     });
     if (!res.ok) {
-      throw new Error(
-        `Failed to download get-pip.py (HTTP ${res.status})`
-      );
+      throw new Error(`Failed to download get-pip.py (HTTP ${res.status})`);
     }
     const scriptText = await res.text();
     fs.writeFileSync(getPipPath, scriptText, "utf8");
@@ -241,7 +506,9 @@ async function ensurePipInVenv(venvPython: string): Promise<void> {
   }
 
   if (!(await hasPip(venvPython))) {
-    throw new Error("pip bootstrap completed, but `python -m pip` is still unavailable.");
+    throw new Error(
+      "pip bootstrap completed, but `python -m pip` is still unavailable."
+    );
   }
 }
 
@@ -269,15 +536,17 @@ async function installEngineDependencies(venvPython: string): Promise<void> {
   );
 }
 
-function setStateInitializing(message?: string) {
+function setStateInitializing(detail?: string) {
   runtimeState.status = "initializing";
   runtimeState.statusLabel = "Initializing Python Environment";
-  runtimeState.error = message;
+  runtimeState.statusDetail = detail;
+  runtimeState.error = undefined;
 }
 
-function setStateInstalling() {
+function setStateInstalling(detail?: string) {
   runtimeState.status = "installing";
   runtimeState.statusLabel = "Installing Dependencies";
+  runtimeState.statusDetail = detail;
   runtimeState.error = undefined;
 }
 
@@ -287,9 +556,13 @@ function setStateReady(params: {
   scipyVersion: string | null;
   pythonExecutable: string;
   venvPath: string | null;
+  pythonSource: PythonInterpreterSource;
+  statusDetail: string;
 }) {
   runtimeState.status = "ready";
   runtimeState.statusLabel = "Python + SciPy Ready";
+  runtimeState.statusDetail = params.statusDetail;
+  runtimeState.pythonSource = params.pythonSource;
   runtimeState.pythonAvailable = true;
   runtimeState.pythonVersion = params.pythonVersion;
   runtimeState.numpyAvailable = true;
@@ -301,9 +574,10 @@ function setStateReady(params: {
   runtimeState.error = undefined;
 }
 
-function setStateUnavailable(errorMsg: string) {
+function setStateUnavailable(errorMsg: string, detail?: string) {
   runtimeState.status = "unavailable";
   runtimeState.statusLabel = "Python Engine Unavailable";
+  runtimeState.statusDetail = detail;
   runtimeState.numpyAvailable = false;
   runtimeState.numpyVersion = null;
   runtimeState.scipyAvailable = false;
@@ -311,63 +585,116 @@ function setStateUnavailable(errorMsg: string) {
   runtimeState.error = errorMsg;
 }
 
+function resolveVenvTargetDir(): string {
+  const override = (process.env.AGENT_HYPO_VENV_DIR || "").trim();
+  if (override) return override;
+  return chooseWritableDir(LOCAL_VENV_DIR, TMP_VENV_DIR);
+}
+
 async function performLocalInitialization(): Promise<LocalRuntimeState> {
   runtimeState.hasAttemptedAutoInit = true;
-  setStateInitializing();
+  setStateInitializing("Checking existing isolated Python environments…");
 
   try {
     // 1. Check if an existing isolated venv already passes the genuine health check (no reinstall!)
-    for (const candidateVenv of [LOCAL_VENV_DIR, TMP_VENV_DIR]) {
-      const candidatePy = getVenvPythonPath(candidateVenv);
-      if (fs.existsSync(candidatePy)) {
-        const health = await verifyInterpreterHealth(candidatePy);
-        if (health) {
-          console.log(
-            `[AGENT HYPO][Python] Reusing verified isolated environment at ${candidatePy} (NumPy ${health.numpy_version}, SciPy ${health.scipy_version})`
-          );
-          setStateReady({
-            pythonVersion: health.python_version || "3.x",
-            numpyVersion: health.numpy_version ?? null,
-            scipyVersion: health.scipy_version ?? null,
-            pythonExecutable: health.python_executable || candidatePy,
-            venvPath: candidateVenv,
-          });
-          return { ...runtimeState };
+    const candidateVenvs = Array.from(
+      new Set(
+        [
+          (process.env.AGENT_HYPO_VENV_DIR || "").trim(),
+          LOCAL_VENV_DIR,
+          TMP_VENV_DIR,
+        ].filter(Boolean)
+      )
+    );
+
+    if (process.env.AGENT_HYPO_SKIP_SYSTEM_PYTHON !== "1") {
+      for (const candidateVenv of candidateVenvs) {
+        const candidatePy = getVenvPythonPath(candidateVenv);
+        if (fs.existsSync(candidatePy)) {
+          const health = await verifyInterpreterHealth(candidatePy);
+          if (health) {
+            const usesStandalone =
+              fs.existsSync(LOCAL_STANDALONE_DIR) ||
+              fs.existsSync(TMP_STANDALONE_DIR);
+            console.log(
+              `[AGENT HYPO][Python] Reusing verified isolated environment at ${candidatePy} (NumPy ${health.numpy_version}, SciPy ${health.scipy_version})`
+            );
+            setStateReady({
+              pythonVersion: health.python_version || "3.x",
+              numpyVersion: health.numpy_version ?? null,
+              scipyVersion: health.scipy_version ?? null,
+              pythonExecutable: health.python_executable || candidatePy,
+              venvPath: candidateVenv,
+              pythonSource: usesStandalone ? "standalone_runtime" : "standard_path",
+              statusDetail: `Verified isolated environment (${candidateVenv})`,
+            });
+            return { ...runtimeState };
+          }
         }
       }
     }
 
-    // 2. Locate base Python 3 interpreter
-    const basePython = await findWorkingBasePython();
+    // 2. Locate preinstalled Python 3 via PYTHON_EXECUTABLE, PATH, or standard absolute paths
+    setStateInitializing("Searching PYTHON_EXECUTABLE, PATH, and standard Python locations…");
+    const searchResult = await findWorkingBasePython();
+    runtimeState.searchedLocations = searchResult.searchedLocations;
+    let basePython = searchResult.resolution;
+
+    // 3. If no system Python interpreter was found anywhere, provision portable standalone Python
     if (!basePython) {
-      setStateUnavailable(
-        "Python 3 interpreter could not be found in this runtime environment."
+      setStateInstalling(
+        "No preinstalled Python 3 found; downloading portable standalone Python 3.11 runtime…"
       );
-      return { ...runtimeState };
+      try {
+        basePython = await findOrProvisionStandalonePython();
+      } catch (provisionErr) {
+        const reason =
+          provisionErr instanceof Error
+            ? provisionErr.message
+            : String(provisionErr);
+        const configuredEnv = (process.env.PYTHON_EXECUTABLE || "").trim();
+        const envHint = configuredEnv
+          ? ` (configured PYTHON_EXECUTABLE="${configuredEnv}" was not executable)`
+          : "";
+        setStateUnavailable(
+          `Python 3 interpreter could not be found in PYTHON_EXECUTABLE, PATH, or standard locations${envHint}, and portable Python provisioning failed (${reason}). Deploy python_backend/main.py externally and set PYTHON_BACKEND_URL.`,
+          "Python 3 interpreter missing and portable provisioning failed"
+        );
+        return { ...runtimeState };
+      }
     }
+
     runtimeState.pythonAvailable = true;
     runtimeState.pythonVersion = basePython.version;
+    runtimeState.pythonSource = basePython.source;
 
-    // 3. Check if base Python already includes verified NumPy + SciPy
-    const baseHealth = await verifyInterpreterHealth(basePython.executable);
-    if (baseHealth) {
-      console.log(
-        `[AGENT HYPO][Python] Verified system Python ${baseHealth.python_version} with NumPy ${baseHealth.numpy_version} & SciPy ${baseHealth.scipy_version}`
-      );
-      setStateReady({
-        pythonVersion: baseHealth.python_version || basePython.version,
-        numpyVersion: baseHealth.numpy_version ?? null,
-        scipyVersion: baseHealth.scipy_version ?? null,
-        pythonExecutable: baseHealth.python_executable || basePython.executable,
-        venvPath: null,
-      });
-      return { ...runtimeState };
+    // 4. Check if base Python already includes verified NumPy + SciPy
+    if (basePython.source !== "standalone_runtime") {
+      const baseHealth = await verifyInterpreterHealth(basePython.executable);
+      if (baseHealth) {
+        console.log(
+          `[AGENT HYPO][Python] Verified Python ${baseHealth.python_version} (${basePython.source}: ${basePython.executable}) with NumPy ${baseHealth.numpy_version} & SciPy ${baseHealth.scipy_version}`
+        );
+        setStateReady({
+          pythonVersion: baseHealth.python_version || basePython.version,
+          numpyVersion: baseHealth.numpy_version ?? null,
+          scipyVersion: baseHealth.scipy_version ?? null,
+          pythonExecutable: baseHealth.python_executable || basePython.executable,
+          venvPath: null,
+          pythonSource: basePython.source,
+          statusDetail: `Using Python ${baseHealth.python_version} (${basePython.source})`,
+        });
+        return { ...runtimeState };
+      }
     }
 
-    // 4. Missing dependencies -> create isolated virtual environment & install NumPy + SciPy
-    const targetVenvDir = chooseWritableVenvDir();
+    // 5. Missing dependencies -> create isolated virtual environment & install NumPy + SciPy
+    const targetVenvDir = resolveVenvTargetDir();
+    setStateInstalling(
+      `Creating isolated environment and installing NumPy + SciPy with ${basePython.executable}…`
+    );
     console.log(
-      `[AGENT HYPO][Python] NumPy/SciPy missing on ${basePython.executable}. Creating isolated environment at ${targetVenvDir}...`
+      `[AGENT HYPO][Python] Installing NumPy + SciPy in isolated venv ${targetVenvDir} using ${basePython.executable} (${basePython.source})...`
     );
     const venvPython = await createIsolatedVenv(
       basePython.executable,
@@ -376,23 +703,24 @@ async function performLocalInitialization(): Promise<LocalRuntimeState> {
     runtimeState.venvPath = targetVenvDir;
     runtimeState.pythonExecutable = venvPython;
 
-    setStateInstalling();
-    console.log(
-      `[AGENT HYPO][Python] Bootstrapping pip and installing NumPy + SciPy into ${venvPython}...`
-    );
     await ensurePipInVenv(venvPython);
     await installEngineDependencies(venvPython);
 
-    // 5. Genuine verification using the exact same interpreter before marking ready
-    setStateInitializing();
+    // 6. Genuine verification using the exact same interpreter before marking ready
+    setStateInitializing("Verifying NumPy, SciPy, and hyp_test_tool3_agent_v2 imports…");
     const verified = await verifyInterpreterHealth(venvPython);
     if (!verified) {
       setStateUnavailable(
-        "Dependencies installed, but importing NumPy/SciPy in the Python health check failed."
+        "Dependencies installed, but importing NumPy/SciPy in the Python health check failed.",
+        "Health verification failed after installation"
       );
       return { ...runtimeState };
     }
 
+    const detailPrefix =
+      basePython.source === "standalone_runtime"
+        ? `Provisioned portable Python ${verified.python_version}`
+        : `Isolated Python ${verified.python_version} (${basePython.source})`;
     console.log(
       `[AGENT HYPO][Python] Isolated environment verified: ${verified.python_executable} (Python ${verified.python_version}, NumPy ${verified.numpy_version}, SciPy ${verified.scipy_version})`
     );
@@ -402,6 +730,8 @@ async function performLocalInitialization(): Promise<LocalRuntimeState> {
       scipyVersion: verified.scipy_version ?? null,
       pythonExecutable: verified.python_executable || venvPython,
       venvPath: targetVenvDir,
+      pythonSource: basePython.source,
+      statusDetail: `${detailPrefix} · NumPy ${verified.numpy_version} · SciPy ${verified.scipy_version}`,
     });
     return { ...runtimeState };
   } catch (err) {
@@ -409,7 +739,8 @@ async function performLocalInitialization(): Promise<LocalRuntimeState> {
     const shortMsg = rawMsg.split("\n")[0]?.trim() || "Unknown setup error";
     console.error("[AGENT HYPO][Python Setup Error]", rawMsg);
     setStateUnavailable(
-      `Automatic Python dependency installation failed (${shortMsg}). Use Retry Setup or configure PYTHON_BACKEND_URL with the FastAPI backend.`
+      `Automatic Python dependency installation failed (${shortMsg}). Click Retry Setup or configure PYTHON_BACKEND_URL with the external FastAPI backend.`,
+      "Dependency installation failed"
     );
     return { ...runtimeState };
   } finally {
@@ -466,6 +797,8 @@ export async function getPythonRuntimeHealth(): Promise<BackendHealthStatus> {
           pythonMode: "fastapi_remote",
           pythonStatus: "unavailable",
           statusLabel: "Python Engine Unavailable",
+          statusDetail: `FastAPI backend returned HTTP ${res.status}`,
+          pythonSource: "fastapi_remote",
           pythonAvailable: false,
           pythonVersion: null,
           numpyAvailable: false,
@@ -495,6 +828,10 @@ export async function getPythonRuntimeHealth(): Promise<BackendHealthStatus> {
         statusLabel: ready
           ? "Python + SciPy Ready"
           : "Python Engine Unavailable",
+        statusDetail: ready
+          ? `Connected to FastAPI backend (${remoteUrl})`
+          : "FastAPI backend reported SciPy is not available",
+        pythonSource: "fastapi_remote",
         pythonAvailable: true,
         pythonVersion: data.python_version ?? null,
         numpyAvailable: Boolean(data.numpy_available ?? data.scipy_available),
@@ -517,6 +854,8 @@ export async function getPythonRuntimeHealth(): Promise<BackendHealthStatus> {
         pythonMode: "fastapi_remote",
         pythonStatus: "unavailable",
         statusLabel: "Python Engine Unavailable",
+        statusDetail: `Unable to reach FastAPI backend at ${remoteUrl}`,
+        pythonSource: "fastapi_remote",
         pythonAvailable: false,
         pythonVersion: null,
         numpyAvailable: false,
@@ -532,7 +871,6 @@ export async function getPythonRuntimeHealth(): Promise<BackendHealthStatus> {
     }
   }
 
-  // Trigger startup check once if not yet initiated
   if (!runtimeState.hasAttemptedAutoInit && !inFlightInit) {
     void initPythonEnvironmentOnStartup();
   }
@@ -543,6 +881,9 @@ export async function getPythonRuntimeHealth(): Promise<BackendHealthStatus> {
     pythonMode: "local_python_cli",
     pythonStatus: runtimeState.status,
     statusLabel: runtimeState.statusLabel,
+    statusDetail: runtimeState.statusDetail,
+    pythonSource: runtimeState.pythonSource,
+    searchedLocations: runtimeState.searchedLocations,
     pythonAvailable: runtimeState.pythonAvailable,
     pythonVersion: runtimeState.pythonVersion,
     numpyAvailable: runtimeState.numpyAvailable,

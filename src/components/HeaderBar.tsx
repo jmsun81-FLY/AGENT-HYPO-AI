@@ -6,19 +6,24 @@ import {
   Loader2,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
 } from "lucide-react";
 import type { BackendHealthStatus, HandoffStage } from "../types/hypothesis";
 
 interface HeaderBarProps {
   handoffStage: HandoffStage;
   health: BackendHealthStatus | null;
+  geminiError?: string | null;
   onLoadSample: () => void;
   onSelectCustom: () => void;
   onResetSession: () => void;
   onOpenStatusModal: () => void;
 }
 
-function getStageDisplay(stage: HandoffStage): { label: string; colorClass: string } {
+function getStageDisplay(
+  stage: HandoffStage,
+  geminiConfigured?: boolean
+): { label: string; colorClass: string } {
   switch (stage) {
     case "sample_loaded":
       return { label: "Sample Loaded · Ready", colorClass: "text-slate-200" };
@@ -35,9 +40,15 @@ function getStageDisplay(stage: HandoffStage): { label: string; colorClass: stri
     case "agentic_completed":
       return { label: "✓ Agentic Handoff Verified", colorClass: "text-teal-300" };
     case "python_error":
-      return { label: "✖ Python Error", colorClass: "text-rose-300" };
+      return { label: "✖ Python Runtime Error", colorClass: "text-rose-300" };
     case "gemini_error":
-      return { label: "✖ Gemini Unavailable", colorClass: "text-amber-300" };
+      return {
+        label:
+          geminiConfigured === false
+            ? "✖ Gemini Key Missing"
+            : "✖ Gemini API Error",
+        colorClass: "text-amber-300",
+      };
     default:
       return { label: "Custom Inputs · Idle", colorClass: "text-slate-300" };
   }
@@ -46,14 +57,23 @@ function getStageDisplay(stage: HandoffStage): { label: string; colorClass: stri
 export function HeaderBar({
   handoffStage,
   health,
+  geminiError,
   onLoadSample,
   onSelectCustom,
   onResetSession,
   onOpenStatusModal,
 }: HeaderBarProps) {
-  const stageInfo = getStageDisplay(handoffStage);
+  const stageInfo = getStageDisplay(handoffStage, health?.geminiConfigured);
   const pythonStatus = health?.pythonStatus ?? "initializing";
   const statusLabel = health?.statusLabel ?? "Initializing Python Environment";
+  const showGeminiAlertBadge =
+    Boolean(health && !health.geminiConfigured) ||
+    health?.geminiStatus === "error" ||
+    Boolean(geminiError);
+  const geminiBadgeLabel =
+    health && !health.geminiConfigured
+      ? "Gemini Key Missing"
+      : health?.geminiStatusLabel || "Gemini API Error";
 
   const statusBadgeClass =
     pythonStatus === "ready"
@@ -117,11 +137,30 @@ export function HeaderBar({
             Reset Session
           </button>
 
+          {showGeminiAlertBadge && (
+            <button
+              type="button"
+              onClick={onOpenStatusModal}
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-950/60 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-900/70 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title={
+                geminiError ||
+                health?.lastGeminiError ||
+                "Inspect Gemini API configuration and status"
+              }
+            >
+              <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+              <span>{geminiBadgeLabel}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onOpenStatusModal}
             className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${statusBadgeClass}`}
-            title="Inspect Python, NumPy, SciPy, and Gemini runtime status"
+            title={
+              health?.statusDetail ||
+              "Inspect Python, NumPy, SciPy, and Gemini runtime status"
+            }
             aria-live="polite"
           >
             {pythonStatus === "ready" ? (

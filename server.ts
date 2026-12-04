@@ -24,9 +24,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const PRIMARY_GEMINI_MODEL = "gemini-3.1-flash-lite";
-const FALLBACK_GEMINI_MODEL = "gemini-4-hydrogen";
+const PRIMARY_GEMINI_MODEL = "gemini-4-hydrogen";
+const FALLBACK_GEMINI_MODEL = "gemini-3.1-flash-lite";
 const GEMINI_MODEL_CHAIN = [PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL];
+const GEMINI_ATTEMPT_TIMEOUT_MS = 25000;
+
+let lastGeminiErrorState: { code: string; message: string } | null = null;
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -54,6 +57,7 @@ function isTransientGeminiError(err: unknown): boolean {
     msg.includes("RESOURCE_EXHAUSTED") ||
     msg.includes("500") ||
     msg.includes("INTERNAL") ||
+    msg.includes("GEMINI_TIMEOUT") ||
     msg.includes("ETIMEDOUT") ||
     msg.includes("ECONNRESET") ||
     msg.includes("fetch failed")
@@ -61,6 +65,7 @@ function isTransientGeminiError(err: unknown): boolean {
 }
 
 function formatFriendlyGeminiError(err: unknown): {
+  code: string;
   userMessage: string;
   httpStatus: number;
   logMessage: string;
@@ -70,24 +75,36 @@ function formatFriendlyGeminiError(err: unknown): {
 
   if (raw.includes("GEMINI_API_KEY is not configured")) {
     return {
+      code: "missing_key",
       userMessage:
-        "Gemini API key is not configured. Check GEMINI_API_KEY in Settings > Secrets.",
+        "Gemini API key is not configured on the server (GEMINI_API_KEY missing). Check Settings > Secrets.",
       httpStatus: 500,
+      logMessage,
+    };
+  }
+  if (raw.includes("GEMINI_TIMEOUT") || raw.includes("ETIMEDOUT")) {
+    return {
+      code: "timeout",
+      userMessage:
+        "Gemini API request timed out. Direct Python execution remains available in the Inputs tab.",
+      httpStatus: 504,
       logMessage,
     };
   }
   if (raw.includes("503") || raw.includes("UNAVAILABLE")) {
     return {
+      code: "service_unavailable",
       userMessage:
-        "The Gemini AI service is temporarily experiencing high demand (503). Please try again in a moment.",
+        "Gemini API is temporarily experiencing high demand (503 UNAVAILABLE). Please try again in a moment.",
       httpStatus: 503,
       logMessage,
     };
   }
   if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) {
     return {
+      code: "rate_limited",
       userMessage:
-        "Gemini API rate limit reached. Please wait a few seconds and try again.",
+        "Gemini API quota or rate limit reached (429 RESOURCE_EXHAUSTED). Wait briefly or verify quota/billing in Settings > Secrets.",
       httpStatus: 429,
       logMessage,
     };
@@ -95,44 +112,106 @@ function formatFriendlyGeminiError(err: unknown): {
   if (
     raw.includes("API_KEY_INVALID") ||
     raw.includes("PERMISSION_DENIED") ||
-    raw.includes("403")
+    raw.includes("403") ||
+    raw.includes("401")
   ) {
     return {
+      code: "invalid_key",
       userMessage:
-        "Gemini API key authorization failed. Please verify your key in Settings > Secrets.",
+        "Gemini API key authorization failed (403/invalid key). Verify GEMINI_API_KEY in Settings > Secrets.",
       httpStatus: 403,
       logMessage,
     };
   }
   if (raw.includes("404") || raw.includes("NOT_FOUND")) {
     return {
+      code: "model_not_found",
       userMessage:
-        "The configured Gemini model could not be reached. Please check the runtime model configuration.",
+        "The configured Gemini model could not be reached (404 NOT_FOUND). Check the runtime model configuration.",
       httpStatus: 502,
       logMessage,
     };
   }
   return {
+    code: "upstream_error",
     userMessage:
-      "Unable to reach the Gemini assistant right now. Please try again in a moment.",
+      "Unable to reach the Gemini API right now. Your Python statistical engine operates independently.",
     httpStatus: 502,
     logMessage,
   };
+}
+
+function getGeminiHealthFields(): {
+  geminiStatus: "configured" | "missing_key" | "error";
+  geminiStatusLabel: string;
+  lastGeminiError: string | null;
+  lastGeminiErrorCode: string | null;
+} {
+  if (!process.env.GEMINI_API_KEY) {
+    return {
+      geminiStatus: "missing_key",
+      geminiStatusLabel: "Gemini Key Missing",
+      lastGeminiError:
+        "GEMINI_API_KEY is not configured in this runtime environment.",
+      lastGeminiErrorCode: "missing_key",
+    };
+  }
+  if (lastGeminiErrorState) {
+    return {
+      geminiStatus: "error",
+      geminiStatusLabel:
+        lastGeminiErrorState.code === "rate_limited"
+          ? "Gemini Rate Limited"
+          : lastGeminiErrorState.code === "invalid_key"
+            ? "Gemini Auth Error"
+            : "Gemini API Error",
+      lastGeminiError: lastGeminiErrorState.message,
+      lastGeminiErrorCode: lastGeminiErrorState.code,
+    };
+  }
+  return {
+    geminiStatus: "configured",
+    geminiStatusLabel: "Gemini Ready",
+    lastGeminiError: null,
+    lastGeminiErrorCode: null,
+  };
+}
+
+async function generateContentWithTimeout(
+  ai: GoogleGenAI,
+  model: string,
+  params: Omit<Parameters<GoogleGenAI["models"]["generateContent"]>[0], "model">
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const res = await Promise.race([
+      ai.models.generateContent({
+        ...params,
+        model,
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`GEMINI_TIMEOUT after ${GEMINI_ATTEMPT_TIMEOUT_MS}ms`));
+        }, GEMINI_ATTEMPT_TIMEOUT_MS);
+      }),
+    ]);
+    lastGeminiErrorState = null;
+    return res;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function generateContentWithRetry(
   ai: GoogleGenAI,
   model: string,
   params: Omit<Parameters<GoogleGenAI["models"]["generateContent"]>[0], "model">,
-  maxAttempts = 3
+  maxAttempts = 2
 ) {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await ai.models.generateContent({
-        ...params,
-        model,
-      });
+      return await generateContentWithTimeout(ai, model, params);
     } catch (err) {
       lastErr = err;
       const transient = isTransientGeminiError(err);
@@ -160,7 +239,7 @@ async function generateContentWithRetryAndFallback(
   for (let i = 0; i < modelChain.length; i++) {
     const model = modelChain[i];
     try {
-      const response = await generateContentWithRetry(ai, model, params, 3);
+      const response = await generateContentWithRetry(ai, model, params, 2);
       return { response, modelUsed: model };
     } catch (err) {
       lastErr = err;
@@ -298,6 +377,7 @@ async function startServer() {
     const status = await getPythonRuntimeHealth();
     res.json({
       ...status,
+      ...getGeminiHealthFields(),
       primaryGeminiModel: PRIMARY_GEMINI_MODEL,
       fallbackGeminiModel: FALLBACK_GEMINI_MODEL,
     });
@@ -308,6 +388,7 @@ async function startServer() {
     const status = await getPythonRuntimeHealth();
     res.json({
       ...status,
+      ...getGeminiHealthFields(),
       primaryGeminiModel: PRIMARY_GEMINI_MODEL,
       fallbackGeminiModel: FALLBACK_GEMINI_MODEL,
     });
@@ -361,8 +442,12 @@ async function startServer() {
       });
     } catch (err) {
       const friendly = formatFriendlyGeminiError(err);
+      lastGeminiErrorState = { code: friendly.code, message: friendly.userMessage };
       console.error("[AGENT HYPO][/api/interpret Error]", friendly.logMessage);
-      res.status(friendly.httpStatus).json({ error: friendly.userMessage });
+      res.status(friendly.httpStatus).json({
+        error: friendly.userMessage,
+        geminiErrorCode: friendly.code,
+      });
     }
   });
 
@@ -424,6 +509,34 @@ async function startServer() {
       const pythonResult = await executeInitializedPython(toolArgs);
       const pythonSucceeded = pythonResult.status === "success";
 
+      const isPythonEnvFailure =
+        !pythonSucceeded &&
+        Boolean(
+          pythonResult.error?.includes("Python 3 interpreter") ||
+            pythonResult.error?.includes("Python Engine Unavailable") ||
+            pythonResult.error?.includes("Failed to connect to Python")
+        );
+
+      if (isPythonEnvFailure) {
+        res.json({
+          reply: `Python runtime error: ${pythonResult.error}`,
+          interpretation: null,
+          geminiError: null,
+          modelUsed: model1,
+          handoff: {
+            handoff1Succeeded: true,
+            pythonSucceeded: false,
+            handoff2Succeeded: false,
+            stage: "python_error",
+            toolName: "run_hypothesis_test",
+            modelUsed: model1,
+            requestedArgs: toolArgs,
+            pythonResult,
+          },
+        });
+        return;
+      }
+
       // Handoff 2 -> Return verified Python JSON (excluding bulky chart coordinates) back to Gemini for interpretation
       const compactForGemini = compactPythonResultForGemini(pythonResult);
       const followUpContents: Content[] = [
@@ -460,7 +573,7 @@ async function startServer() {
               tools: [{ functionDeclarations: [runHypothesisTestDeclaration] }],
             },
           },
-          3
+          2
         );
         finalText = res2.text?.trim() || "";
         handoff2Succeeded = Boolean(finalText);
@@ -542,8 +655,12 @@ async function startServer() {
       });
     } catch (err) {
       const friendly = formatFriendlyGeminiError(err);
+      lastGeminiErrorState = { code: friendly.code, message: friendly.userMessage };
       console.error("[AGENT HYPO][/api/chat Error]", friendly.logMessage);
-      res.status(friendly.httpStatus).json({ error: friendly.userMessage });
+      res.status(friendly.httpStatus).json({
+        error: friendly.userMessage,
+        geminiErrorCode: friendly.code,
+      });
     }
   });
 

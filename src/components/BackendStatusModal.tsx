@@ -6,11 +6,12 @@ import {
   RotateCw,
   X,
 } from "lucide-react";
-import type { BackendHealthStatus } from "../types/hypothesis";
+import type { BackendHealthStatus, PythonInterpreterSource } from "../types/hypothesis";
 
 interface BackendStatusModalProps {
   isOpen: boolean;
   health: BackendHealthStatus | null;
+  geminiError?: string | null;
   loading: boolean;
   retrying: boolean;
   onRefresh: () => void;
@@ -18,9 +19,27 @@ interface BackendStatusModalProps {
   onClose: () => void;
 }
 
+function formatPythonSourceLabel(source?: PythonInterpreterSource | null): string {
+  switch (source) {
+    case "env_var":
+      return "PYTHON_EXECUTABLE";
+    case "path":
+      return "System PATH";
+    case "standard_path":
+      return "Standard OS Path";
+    case "standalone_runtime":
+      return "Portable Standalone Python";
+    case "fastapi_remote":
+      return "External FastAPI";
+    default:
+      return "Local CLI";
+  }
+}
+
 export function BackendStatusModal({
   isOpen,
   health,
+  geminiError,
   loading,
   retrying,
   onRefresh,
@@ -35,6 +54,7 @@ export function BackendStatusModal({
     pythonStatus === "initializing" ||
     pythonStatus === "installing" ||
     retrying;
+  const effectiveGeminiError = geminiError || health?.lastGeminiError;
 
   return (
     <div
@@ -46,7 +66,7 @@ export function BackendStatusModal({
       <div className="w-full max-w-2xl rounded-lg border border-slate-200 bg-white shadow-lg">
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
           <h2 id="engine-status-title" className="text-base font-semibold text-slate-900">
-            Runtime Architecture &amp; Python Backend Status
+            Runtime Architecture &amp; Backend Diagnostics
           </h2>
           <button
             type="button"
@@ -63,15 +83,20 @@ export function BackendStatusModal({
             <div className="rounded-md border border-slate-200 bg-slate-50 p-3">
               <div className="text-xs font-medium text-slate-500">Gemini API (Server-Side)</div>
               <div className="mt-1 flex items-center gap-1.5 font-medium text-slate-900">
-                {health?.geminiConfigured ? (
+                {!health?.geminiConfigured ? (
                   <>
-                    <CheckCircle2 className="h-4 w-4 text-emerald-700" />
-                    <span>Configured via server environment</span>
+                    <AlertTriangle className="h-4 w-4 text-red-700" />
+                    <span>GEMINI_API_KEY missing</span>
+                  </>
+                ) : effectiveGeminiError ? (
+                  <>
+                    <AlertTriangle className="h-4 w-4 text-amber-700" />
+                    <span>{health.geminiStatusLabel || "Gemini API Error"}</span>
                   </>
                 ) : (
                   <>
-                    <AlertTriangle className="h-4 w-4 text-red-700" />
-                    <span>GEMINI_API_KEY not found</span>
+                    <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                    <span>Configured &amp; Ready</span>
                   </>
                 )}
               </div>
@@ -80,6 +105,11 @@ export function BackendStatusModal({
                   Primary: {health.primaryGeminiModel}
                   {health.fallbackGeminiModel ? ` · Fallback: ${health.fallbackGeminiModel}` : ""}
                 </div>
+              )}
+              {effectiveGeminiError && (
+                <p className="mt-1.5 text-[11px] text-amber-800 break-words">
+                  {effectiveGeminiError}
+                </p>
               )}
             </div>
 
@@ -97,8 +127,13 @@ export function BackendStatusModal({
               </div>
               <div className="mt-1 font-mono text-[11px] text-slate-600">
                 {health?.pythonVersion ? `Python ${health.pythonVersion} · ` : ""}
-                {health?.pythonMode === "fastapi_remote" ? "FastAPI Remote" : "Local Isolated CLI"}
+                {formatPythonSourceLabel(health?.pythonSource)}
               </div>
+              {health?.statusDetail && (
+                <p className="mt-1 text-[11px] text-slate-600 break-words">
+                  {health.statusDetail}
+                </p>
+              )}
             </div>
 
             <div className="rounded-md border border-slate-200 bg-slate-50 p-3 sm:col-span-2">
@@ -131,23 +166,29 @@ export function BackendStatusModal({
                     <div>
                       <span className="font-medium text-slate-900">{statusLabel}</span>
                       <p className="mt-0.5 text-xs text-slate-600">
-                        {pythonStatus === "installing"
-                          ? "Creating an isolated Python environment and installing NumPy + SciPy dependencies. Statistical test execution is temporarily paused until verification completes."
-                          : "Checking Python, NumPy, SciPy, and hyp_test_tool3_agent_v2.py availability…"}
+                        {health?.statusDetail ||
+                          (pythonStatus === "installing"
+                            ? "Provisioning an isolated Python + NumPy + SciPy runtime. Statistical execution is temporarily paused until verification completes."
+                            : "Searching PYTHON_EXECUTABLE, PATH, and standard locations…")}
                       </p>
                     </div>
                   </>
                 ) : (
                   <>
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
-                    <div>
+                    <div className="min-w-0">
                       <span className="font-medium text-slate-900">
-                        Python + SciPy could not be initialized automatically
+                        Python + SciPy runtime unavailable in this container
                       </span>
-                      <p className="mt-0.5 text-xs text-slate-600">
+                      <p className="mt-0.5 text-xs text-slate-600 break-words">
                         {health?.error ||
-                          "NumPy/SciPy dependencies are missing or could not be installed automatically in this environment. Click Retry Python Setup below or configure an external FastAPI backend via PYTHON_BACKEND_URL."}
+                          "Python 3 or NumPy/SciPy could not be provisioned automatically. Click Retry Python Setup below or configure an external FastAPI backend via PYTHON_BACKEND_URL."}
                       </p>
+                      {health?.searchedLocations && health.searchedLocations.length > 0 && (
+                        <p className="mt-1.5 font-mono text-[10.5px] text-slate-500 break-words">
+                          Searched: {health.searchedLocations.join(", ")}
+                        </p>
+                      )}
                     </div>
                   </>
                 )}
@@ -157,18 +198,18 @@ export function BackendStatusModal({
 
           {health?.error && pythonStatus === "unavailable" && (
             <div className="rounded-md border border-red-200 bg-red-50 p-3 text-xs text-red-800">
-              <div className="font-semibold">Engine Initialization Error</div>
+              <div className="font-semibold">Python Runtime Error Details</div>
               <p className="mt-1 break-words">{health.error}</p>
             </div>
           )}
 
           <div className="space-y-2 border-t border-slate-200 pt-4">
             <h3 className="text-sm font-semibold text-slate-900">
-              External FastAPI + SciPy Option (Recommended if Sandbox Blocks Package Installs)
+              External FastAPI + SciPy Deployment (Recommended for Shared Multi-User Hosting)
             </h3>
             <ol className="list-decimal space-y-2 pl-4 text-xs text-slate-600">
               <li>
-                Install dependencies from{" "}
+                Deploy <code className="font-mono text-slate-800">python_backend/</code> (or run locally) with{" "}
                 <code className="font-mono text-slate-800">python_backend/requirements.txt</code>:
                 <pre className="mt-1 overflow-x-auto rounded bg-slate-900 p-2 font-mono text-[11px] text-slate-100">
                   cd python_backend && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
@@ -181,12 +222,8 @@ export function BackendStatusModal({
                 </pre>
               </li>
               <li>
-                Configure <code className="font-mono text-slate-800">PYTHON_BACKEND_URL=&quot;https://your-fastapi-url&quot;</code>{" "}
-                in your server environment (or Cloud Run / Secrets) and restart the server.
-              </li>
-              <li>
-                Verify execution via <code className="font-mono text-slate-800">GET /api/health</code>{" "}
-                or click <strong>Refresh Status</strong> below.
+                Set <code className="font-mono text-slate-800">PYTHON_BACKEND_URL=&quot;https://your-fastapi-url&quot;</code>{" "}
+                in your server Secrets / environment variables and restart the app.
               </li>
             </ol>
           </div>

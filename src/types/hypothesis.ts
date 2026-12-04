@@ -123,14 +123,30 @@ export interface PythonHypothesisResult {
   engine?: PythonEngineMetadata;
 }
 
+export type PythonInterpreterSource =
+  | "env_var"
+  | "path"
+  | "standard_path"
+  | "standalone_runtime"
+  | "fastapi_remote";
+
+export type GeminiRuntimeStatus = "configured" | "missing_key" | "error";
+
 export interface BackendHealthStatus {
   ok: boolean;
   geminiConfigured: boolean;
+  geminiStatus?: GeminiRuntimeStatus;
+  geminiStatusLabel?: string;
+  lastGeminiError?: string | null;
+  lastGeminiErrorCode?: string | null;
   primaryGeminiModel?: string;
   fallbackGeminiModel?: string;
   pythonMode: "fastapi_remote" | "local_python_cli";
   pythonStatus: PythonInitStatus;
   statusLabel: string;
+  statusDetail?: string;
+  pythonSource?: PythonInterpreterSource | null;
+  searchedLocations?: string[];
   pythonAvailable: boolean;
   pythonVersion: string | null;
   numpyAvailable: boolean;

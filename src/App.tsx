@@ -146,6 +146,8 @@ export default function App() {
       setHealth({
         ok: false,
         geminiConfigured: false,
+        geminiStatus: "error",
+        geminiStatusLabel: "Server Unreachable",
         pythonMode: "local_python_cli",
         pythonStatus: "unavailable",
         statusLabel: "Python Engine Unavailable",
@@ -400,7 +402,8 @@ export default function App() {
       if (!res.ok || data.error) {
         const friendlyErr =
           data.error ||
-          "Gemini is temporarily unavailable. You can still run the test directly in Python from the Inputs tab.";
+          "Gemini API request could not be completed. You can still run the test directly in Python from the Inputs tab.";
+        setGeminiError(friendlyErr);
         setMessages((prev) => [
           ...prev,
           {
@@ -411,7 +414,6 @@ export default function App() {
           },
         ]);
         if (pythonResult?.status === "success" && !isStale) {
-          setGeminiError(friendlyErr);
           setHandoffStage(
             executionMode === "agentic_handoff"
               ? handoff2Succeeded
@@ -550,6 +552,7 @@ export default function App() {
       <HeaderBar
         handoffStage={handoffStage}
         health={health}
+        geminiError={geminiError}
         onLoadSample={handleLoadSample}
         onSelectCustom={handleSelectCustom}
         onResetSession={handleResetSession}
@@ -713,7 +716,7 @@ export default function App() {
               <span className="truncate sm:whitespace-normal">
                 <strong className="font-semibold">Python Engine Unavailable:</strong>{" "}
                 {health?.error ||
-                  "NumPy and SciPy could not be verified automatically in this environment."}
+                  "Python 3, NumPy, or SciPy could not be verified automatically in this environment."}
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -738,6 +741,28 @@ export default function App() {
                 Engine Status
               </button>
             </div>
+          </div>
+        )}
+
+        {health && !health.geminiConfigured && (
+          <div
+            role="status"
+            className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+              <span className="truncate sm:whitespace-normal">
+                <strong className="font-semibold">Gemini API Key Missing:</strong>{" "}
+                GEMINI_API_KEY is not set in this runtime environment. Conversational AI is disabled, while direct Python statistical execution operates independently.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsStatusModalOpen(true)}
+              className="rounded border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 shrink-0 cursor-pointer"
+            >
+              Engine Status
+            </button>
           </div>
         )}
 
@@ -974,6 +999,7 @@ export default function App() {
       <BackendStatusModal
         isOpen={isStatusModalOpen}
         health={health}
+        geminiError={geminiError}
         loading={isLoadingHealth}
         retrying={isRetryingPython}
         onRefresh={fetchHealth}
